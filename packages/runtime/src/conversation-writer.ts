@@ -234,67 +234,102 @@ export class ConversationRecordWriter {
 		}
 	}
 
+	/**
+	 * Append `record` unless a record with its id is already durable, and
+	 * return that existing record. The presence check runs inside the writer's
+	 * serialized queue, so concurrent callers cannot both observe the record as
+	 * absent and append it twice: the second append would carry a fresh
+	 * producer sequence that the store's attempt fence rejects, failing the
+	 * shared writer.
+	 */
+	appendIfAbsent(
+		record: ConversationRecord,
+		options: ConversationAppendOptions = {},
+	): Promise<IndexedConversationRecord | undefined> {
+		try {
+			this.assertActive();
+			return this.serialize(async () => {
+				const existing = (await this.loadReducedState()).recordsById.get(record.id);
+				if (existing) return existing;
+				await this.writeBatch([record], options);
+				return undefined;
+			});
+		} catch (error) {
+			return Promise.reject(error);
+		}
+	}
+
 	private appendBatch(
 		records: readonly ConversationRecord[],
 		options: ConversationAppendOptions,
 	): Promise<{ offset: string }> {
-		const operation = this.tail.then(async () => {
-			this.assertActive();
-			const reduced = this.reducedState
-				? reduceConversationRecords(
-						this.reducedState,
-						records,
-						formatOffset(parseOffset(this.reducedState.recordsThroughOffset) + 1),
-					)
-				: undefined;
-			const producerSequence = this.nextProducerSequence;
-			const input = {
-				path: this.path,
-				producerId: this.claim.producerId,
-				producerEpoch: this.claim.producerEpoch,
-				incarnation: this.claim.incarnation,
-				producerSequence,
-				...(options.submission ? { submission: options.submission } : {}),
-				records,
-			};
-			try {
-				let result: { offset: string };
-				try {
-					result = await this.store.append(input);
-				} catch (firstError) {
-					try {
-						result = await this.store.append(input);
-					} catch {
-						throw firstError;
-					}
-				}
-				this.nextProducerSequence = producerSequence + 1;
-				if (reduced) {
-					reduced.recordsThroughOffset = result.offset;
-					this.reducedState = reduced;
-					this.foldHost.adoptState(reduced, this.claim.incarnation);
-					// Durable fold checkpoint. The encode is synchronous (states
-					// are never mutated after publication, so it reads a stable
-					// snapshot); the store write floats off the append's critical
-					// path — the batch is durable either way, and a lost
-					// checkpoint just means the next cold load folds a longer
-					// suffix.
-					this.batchesSinceFoldCheckpoint += 1;
-					if (this.batchesSinceFoldCheckpoint >= FOLD_CHECKPOINT_INTERVAL) {
-						this.batchesSinceFoldCheckpoint = 0;
-						writeFoldCheckpoint(this.store, this.path, reduced, this.claim.incarnation);
-					}
-				}
-				return result;
-			} catch (error) {
-				throw this.fail(error);
-			}
-		});
-		this.tail = operation.then(
+		return this.serialize(() => this.writeBatch(records, options));
+	}
+
+	private serialize<T>(operation: () => Promise<T>): Promise<T> {
+		const result = this.tail.then(operation);
+		this.tail = result.then(
 			() => {},
 			() => {},
 		);
-		return operation;
+		return result;
+	}
+
+	/** Runs only inside {@link serialize}. */
+	private async writeBatch(
+		records: readonly ConversationRecord[],
+		options: ConversationAppendOptions,
+	): Promise<{ offset: string }> {
+		this.assertActive();
+		const reduced = this.reducedState
+			? reduceConversationRecords(
+					this.reducedState,
+					records,
+					formatOffset(parseOffset(this.reducedState.recordsThroughOffset) + 1),
+				)
+			: undefined;
+		const producerSequence = this.nextProducerSequence;
+		const input = {
+			path: this.path,
+			producerId: this.claim.producerId,
+			producerEpoch: this.claim.producerEpoch,
+			incarnation: this.claim.incarnation,
+			producerSequence,
+			...(options.submission ? { submission: options.submission } : {}),
+			records,
+		};
+		try {
+			let result: { offset: string };
+			try {
+				result = await this.store.append(input);
+			} catch (firstError) {
+				try {
+					result = await this.store.append(input);
+				} catch {
+					throw firstError;
+				}
+			}
+			this.nextProducerSequence = producerSequence + 1;
+			if (reduced) {
+				reduced.recordsThroughOffset = result.offset;
+				this.reducedState = reduced;
+				this.foldHost.adoptState(reduced, this.claim.incarnation);
+				// Durable fold checkpoint. The encode is synchronous (states
+				// are never mutated after publication, so it reads a stable
+				// snapshot); the store write floats off the append's critical
+				// path — the batch is durable either way, and a lost
+				// checkpoint just means the next cold load folds a longer
+				// suffix.
+				this.batchesSinceFoldCheckpoint += 1;
+				if (this.batchesSinceFoldCheckpoint >= FOLD_CHECKPOINT_INTERVAL) {
+					this.batchesSinceFoldCheckpoint = 0;
+					writeFoldCheckpoint(this.store, this.path, reduced, this.claim.incarnation);
+				}
+			}
+			return result;
+		} catch (error) {
+			throw this.fail(error);
+		}
 	}
 
 	private assertActive(): void {

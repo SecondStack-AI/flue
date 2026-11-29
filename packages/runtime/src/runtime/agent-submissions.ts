@@ -1279,10 +1279,10 @@ async function settleSubmissionWithRecord(
 		}
 		return;
 	}
-	const existing = await conversationWriter.getRecord(eventKey);
-	if (!existing) {
-		await conversationWriter.append([obligation.record], { submission: attempt });
-	} else if (JSON.stringify(existing) !== JSON.stringify(obligation.record)) {
+	const existing = await conversationWriter.appendIfAbsent(obligation.record, {
+		submission: attempt,
+	});
+	if (existing && JSON.stringify(existing) !== JSON.stringify(obligation.record)) {
 		// A canonical settlement record with this submission's deterministic key
 		// already exists but its content differs from what this attempt computed.
 		// Attempt fencing makes this unreachable in normal operation (a settled
@@ -1330,9 +1330,8 @@ export async function finalizePendingSettlement(
 	emitCoordinatorEvent?: CoordinatorEventEmitter,
 ): Promise<void> {
 	const attempt = { submissionId: pending.submissionId, attemptId: pending.attemptId };
-	const canonical = await writer.getRecord(pending.recordId);
-	if (!canonical) await writer.append([pending.record], { submission: attempt });
-	else if (JSON.stringify(canonical) !== JSON.stringify(pending.record)) {
+	const canonical = await writer.appendIfAbsent(pending.record, { submission: attempt });
+	if (canonical && JSON.stringify(canonical) !== JSON.stringify(pending.record)) {
 		throw new Error(
 			'[flue] Pending settlement does not match its canonical record. Clear incompatible beta persistence.',
 		);
