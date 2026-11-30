@@ -1,5 +1,5 @@
 import { FOLD_CHECKPOINT_INTERVAL, writeFoldCheckpoint } from './conversation-fold-checkpoint.ts';
-import { type ConversationFoldHost, getConversationFoldHost } from './conversation-fold-host.ts';
+import { getConversationFoldHost } from './conversation-fold-host.ts';
 import type {
 	CanonicalChildSessionRef,
 	ConversationCreatedRecord,
@@ -45,7 +45,8 @@ export class ConversationRecordWriter {
 	private lifecycle: WriterLifecycle = { status: 'active' };
 	private tail: Promise<void> = Promise.resolve();
 	private nextProducerSequence: number;
-	private reducedState: ReducedInstanceState | undefined;
+	private lastKnownOffset: string;
+	private foldLoaded = false;
 	private pendingRecords: ConversationRecord[] = [];
 	private pendingOptions: ConversationAppendOptions | undefined;
 	private pendingTimer: ReturnType<typeof setTimeout> | undefined;
@@ -55,7 +56,6 @@ export class ConversationRecordWriter {
 	private rejectPending: ((error: unknown) => void) | undefined;
 	private lastFlushStartedAt = 0;
 
-	private readonly foldHost: ConversationFoldHost;
 	private batchesSinceFoldCheckpoint = 0;
 
 	private constructor(
@@ -65,8 +65,7 @@ export class ConversationRecordWriter {
 		private readonly onFailed?: (writer: ConversationRecordWriter) => void,
 	) {
 		this.nextProducerSequence = claim.nextProducerSequence;
-		this.foldHost = getConversationFoldHost(store, path);
-		this.foldHost.pin();
+		this.lastKnownOffset = claim.offset;
 	}
 
 	static async create(options: {
@@ -83,22 +82,37 @@ export class ConversationRecordWriter {
 
 	async loadReducedState(): Promise<ReducedInstanceState> {
 		this.assertActive();
-		if (this.reducedState) return this.reducedState;
-		// The shared fold host serves the same state a from-scratch load
-		// produces — and reuses a fold a read already paid for. The producer
-		// fence guarantees no other writer can append behind this claim, so
-		// the host's head is this writer's head.
+		const host = getConversationFoldHost(this.store, this.path);
+		const cached = host.getCachedState(this.claim.incarnation, this.lastKnownOffset);
+		if (cached) {
+			this.foldLoaded = true;
+			return cached;
+		}
 		const sequenceBefore = this.nextProducerSequence;
-		const loaded = await this.foldHost.getStateAtHead();
+		const loaded = await host.getStateAtHead();
 		this.assertActive();
-		// A first append racing this load would make the loaded state stale —
-		// and, once memoized, every later append would fold onto it and publish
-		// the gap to the shared host. The enqueue path can append before this
-		// load completes — a leading-edge flush is scheduled as a microtask —
-		// so re-loading keeps the host safe if one ever does.
+		// A leading-edge flush can advance the stream while the fold loads.
 		if (this.nextProducerSequence !== sequenceBefore) return this.loadReducedState();
-		this.reducedState ??= loaded;
-		return this.reducedState;
+		this.lastKnownOffset = loaded.recordsThroughOffset;
+		this.foldLoaded = true;
+		return loaded;
+	}
+
+	pinFold(signal: AbortSignal): Disposable | undefined {
+		if (signal.aborted) return undefined;
+		let releasePin: (() => void) | undefined = getConversationFoldHost(this.store, this.path).pin();
+		// A provider that ignores abort must not pin the fold indefinitely.
+		const release = () => {
+			releasePin?.();
+			releasePin = undefined;
+		};
+		signal.addEventListener('abort', release, { once: true });
+		return {
+			[Symbol.dispose]() {
+				signal.removeEventListener('abort', release);
+				release();
+			},
+		};
 	}
 
 	async getConversationLeaf(conversationId: string): Promise<string | null> {
@@ -131,7 +145,7 @@ export class ConversationRecordWriter {
 	}
 
 	get offset(): string {
-		return this.reducedState?.recordsThroughOffset ?? this.claim.offset;
+		return this.lastKnownOffset;
 	}
 
 	get failed(): boolean {
@@ -198,7 +212,7 @@ export class ConversationRecordWriter {
 			this.pendingTimer = undefined;
 			if (this.pendingRecords.length === 0) {
 				return Promise.resolve({
-					offset: this.reducedState?.recordsThroughOffset ?? this.claim.offset,
+					offset: this.lastKnownOffset,
 				});
 			}
 			this.lastFlushStartedAt = Date.now();
@@ -281,11 +295,12 @@ export class ConversationRecordWriter {
 		options: ConversationAppendOptions,
 	): Promise<{ offset: string }> {
 		this.assertActive();
-		const reduced = this.reducedState
+		const base = this.foldLoaded ? await this.loadReducedState() : undefined;
+		const reduced = base
 			? reduceConversationRecords(
-					this.reducedState,
+					base,
 					records,
-					formatOffset(parseOffset(this.reducedState.recordsThroughOffset) + 1),
+					formatOffset(parseOffset(base.recordsThroughOffset) + 1),
 				)
 			: undefined;
 		const producerSequence = this.nextProducerSequence;
@@ -310,10 +325,10 @@ export class ConversationRecordWriter {
 				}
 			}
 			this.nextProducerSequence = producerSequence + 1;
+			this.lastKnownOffset = result.offset;
 			if (reduced) {
 				reduced.recordsThroughOffset = result.offset;
-				this.reducedState = reduced;
-				this.foldHost.adoptState(reduced, this.claim.incarnation);
+				getConversationFoldHost(this.store, this.path).adoptState(reduced, this.claim.incarnation);
 				// Durable fold checkpoint. The encode is synchronous (states
 				// are never mutated after publication, so it reads a stable
 				// snapshot); the store write floats off the append's critical
@@ -339,7 +354,6 @@ export class ConversationRecordWriter {
 	private fail(error: unknown): unknown {
 		if (this.lifecycle.status === 'failed') return this.lifecycle.error;
 		this.lifecycle = { status: 'failed', error };
-		this.foldHost.unpin();
 		this.onFailed?.(this);
 		if (this.pendingTimer) clearTimeout(this.pendingTimer);
 		this.pendingTimer = undefined;

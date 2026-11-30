@@ -15,7 +15,7 @@ import { parseOffset } from './runtime/stream-offsets.ts';
  * Reads served from a host fold only the batches appended since the last
  * call instead of replaying the stream from the origin; the writer adopts
  * its post-append state into the same host, so on a warm instance the writer
- * and all readers reference a single state object.
+ * and all readers use a single state object.
  *
  * The host is fold-only: it never creates streams and never acquires the
  * producer, so a read can never fence out a live writer (acquiring the
@@ -40,7 +40,14 @@ export class ConversationFoldHost {
 	constructor(
 		private readonly store: ConversationStreamStore,
 		readonly path: string,
+		private readonly trimRegistry: () => void,
 	) {}
+
+	getCachedState(incarnation: string, offset: string): ReducedInstanceState | undefined {
+		if (this.incarnation === incarnation && this.state?.recordsThroughOffset === offset) {
+			return this.state;
+		}
+	}
 
 	/**
 	 * The reduced state at the durable head. Calls are serialized so
@@ -59,11 +66,10 @@ export class ConversationFoldHost {
 
 	/**
 	 * Adopt a post-append state from the instance's writer. Keeps the host at
-	 * head without a store read and deduplicates residency: after an append,
-	 * the writer's memoized state and the host's cached state are the same
-	 * object. Ignored when the host already holds a strictly newer state.
+	 * head without a store read. Ignored when the host already holds a
+	 * strictly newer state of the same incarnation.
 	 */
-	adoptState(state: ReducedInstanceState, incarnation: string): void {
+	adoptState(state: ReducedInstanceState, incarnation: string): ReducedInstanceState {
 		if (this.incarnation !== incarnation) {
 			this.state = undefined;
 			this.incarnation = incarnation;
@@ -74,15 +80,16 @@ export class ConversationFoldHost {
 		) {
 			this.state = state;
 		}
+		return this.state;
 	}
 
-	/** Pinned hosts (live writers) are exempt from registry eviction. */
-	pin(): void {
+	/** Active execution can pin its fold across writes and reads. */
+	pin(): () => void {
 		this.pins += 1;
-	}
-
-	unpin(): void {
-		this.pins = Math.max(0, this.pins - 1);
+		return () => {
+			this.pins -= 1;
+			if (this.pins === 0) this.trimRegistry();
+		};
 	}
 
 	get pinned(): boolean {
@@ -104,9 +111,12 @@ export class ConversationFoldHost {
 			this.incarnation = meta.incarnation;
 		}
 		if (!this.state) {
-			this.state = await loadReducedConversationState({ store: this.store, path: this.path });
-			writeFoldCheckpoint(this.store, this.path, this.state, meta.incarnation);
-			return this.state;
+			const loaded = await loadReducedConversationState({ store: this.store, path: this.path });
+			// An append may have advanced the fold while the cold load awaited storage.
+			if (this.incarnation !== meta.incarnation) return loaded;
+			const state = this.adoptState(loaded, meta.incarnation);
+			writeFoldCheckpoint(this.store, this.path, state, meta.incarnation);
+			return state;
 		}
 		// Fold the suffix into a clone and swap on success. The first new batch
 		// pays the failure-atomicity clone (reduceConversationRecords); the rest
@@ -141,23 +151,22 @@ export class ConversationFoldHost {
 	}
 }
 
-/**
- * Cap on cached folds without a live writer. Writer-pinned hosts are exempt
- * (Node already keeps one writer per touched path for the process lifetime);
- * the cap bounds read-only paths in many-instance processes. An evicted host
- * costs one from-scratch replay on the next read.
- */
-const MAX_IDLE_HOSTS = 64;
+const MAX_CACHED_FOLDS = 64;
 
 const hostsByStore = new WeakMap<ConversationStreamStore, Map<string, ConversationFoldHost>>();
 
-/**
- * The shared fold host for one instance's conversation stream. Keyed by store
- * instance and path, so every consumer of the same store — HTTP read routes,
- * in-process observers, and the instance's writer — shares one fold. Entries
- * are LRU-evicted past {@link MAX_IDLE_HOSTS}, except hosts pinned by a live
- * writer.
- */
+function trimConversationFolds(
+	hosts: Map<string, ConversationFoldHost>,
+	accessed?: ConversationFoldHost,
+): void {
+	if (hosts.size <= MAX_CACHED_FOLDS) return;
+	for (const [path, host] of hosts) {
+		if (hosts.size <= MAX_CACHED_FOLDS) break;
+		if (!host.pinned && host !== accessed) hosts.delete(path);
+	}
+}
+
+/** Shared LRU per store. Pinned folds can exceed the cap while work is active. */
 export function getConversationFoldHost(
 	store: ConversationStreamStore,
 	path: string,
@@ -173,14 +182,9 @@ export function getConversationFoldHost(
 		hosts.set(path, existing);
 		return existing;
 	}
-	const host = new ConversationFoldHost(store, path);
-	hosts.set(path, host);
-	if (hosts.size > MAX_IDLE_HOSTS) {
-		for (const [key, candidate] of hosts) {
-			if (candidate.pinned || candidate === host) continue;
-			hosts.delete(key);
-			break;
-		}
-	}
+	const registry = hosts;
+	const host = new ConversationFoldHost(store, path, () => trimConversationFolds(registry));
+	registry.set(path, host);
+	trimConversationFolds(registry, host);
 	return host;
 }
