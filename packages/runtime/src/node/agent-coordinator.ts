@@ -379,7 +379,8 @@ export function createNodeAgentCoordinator(options: {
 		const emitCoordinatorEvent = coordinatorEventEmitter(claimed.input);
 		const task = (async () => {
 			const conversationWriter = await getConversationWriter(claimed.input);
-			return processSubmission({
+			using _fold = conversationWriter?.pinFold(controller.signal);
+			return await processSubmission({
 				submissions,
 				submission: claimed,
 				resolveAgent,
@@ -1033,8 +1034,12 @@ export function createNodeAgentCoordinator(options: {
 				const agent = resolveAgent(agentName);
 				if (!(await conversationStreamStore.getMeta(path)))
 					throw new AgentInstanceNotFoundError({ id: instanceId });
-				const writer = await getConversationWriter({ agent: agentName, id: instanceId });
-				const state = await writer!.loadReducedState();
+				const writer = (await getConversationWriter({ agent: agentName, id: instanceId }))!;
+				const signal = options.signal
+					? AbortSignal.any([options.signal, abort.signal])
+					: abort.signal;
+				using _fold = writer.pinFold(signal);
+				const state = await writer.loadReducedState();
 				if (
 					![...state.conversations.values()].some(
 						(conversation) =>
@@ -1059,7 +1064,7 @@ export function createNodeAgentCoordinator(options: {
 					const session = await harness.session(SUBMISSION_SESSION_NAME);
 					const result = await session.compact({
 						...options,
-						signal: options.signal ? AbortSignal.any([options.signal, abort.signal]) : abort.signal,
+						signal,
 					});
 					await ctx.flushEventCallbacks();
 					return result;
