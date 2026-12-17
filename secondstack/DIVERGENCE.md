@@ -17,7 +17,10 @@ The Apache-2.0 license and upstream history are retained.
 | Externally fenced Node startup lease recovery                     | Runtime restart tests cover unexpired leases, default expiry and stale writes                | Upstream supports startup takeover under exclusive external ownership                  |
 | Serialized settlement append (withastro/flue#958)                 | Runtime test races two finalizers on one writer; PostgreSQL adapter suite                    | Upstream settles an already durable canonical record idempotently under concurrency    |
 | Bounded Node conversation fold residency (withastro/flue#822)     | Runtime regression covers eviction, active turns and rehydration                             | Upstream bounds reduced state independently of producer ownership                      |
-| Data writes while the first step streams (withastro/flue#992)     | Runtime tests cover live delivery, reconnect, cancellation, retry, crash and old records     | Upstream delivers data writes made during the first model call                         |
+| Data writes while the first step streams (withastro/flue#992)     | Runtime tests cover live delivery, reconnect, cancellation, retry, crash and old records     | Move to Flue 3, which shows a waiting model call in its own way                        |
+
+Upstream closed withastro/flue#992 as intended behavior: Flue 3 refuses every data write made during a model call.
+Drop this change when moving to Flue 3, and show a waiting call through Pi's live generation state instead (`generation.deferred` or `generation.retry` in the `pi.live` document).
 
 SecondStack Agent Platform owns the external shard fence for `start({ reclaimLeasesOnStartup: true })` and must hold exclusive runtime ownership of the persistence scope before enabling it.
 
