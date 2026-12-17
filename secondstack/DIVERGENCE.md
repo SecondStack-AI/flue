@@ -17,6 +17,10 @@ The Apache-2.0 license and upstream history are retained.
 | Externally fenced Node startup lease recovery                     | Runtime restart tests cover unexpired leases, default expiry and stale writes                | Upstream supports startup takeover under exclusive external ownership                  |
 | Serialized settlement append (withastro/flue#958)                 | Runtime test races two finalizers on one writer; PostgreSQL adapter suite                    | Upstream settles an already durable canonical record idempotently under concurrency    |
 | Bounded Node conversation fold residency (withastro/flue#822)     | Runtime regression covers eviction, active turns and rehydration                             | Upstream bounds reduced state independently of producer ownership                      |
+| Data writes while the first step streams (withastro/flue#992)     | Runtime tests cover live delivery, reconnect, cancellation, retry, crash and old records     | Move to Flue 3, which shows a waiting model call in its own way                        |
+
+Upstream closed withastro/flue#992 as intended behavior: Flue 3 refuses every data write made during a model call.
+Drop this change when moving to Flue 3, and show a waiting call through Pi's live generation state instead (`generation.deferred` or `generation.retry` in the `pi.live` document).
 
 SecondStack Agent Platform owns the external shard fence for `start({ reclaimLeasesOnStartup: true })` and must hold exclusive runtime ownership of the persistence scope before enabling it.
 
@@ -41,6 +45,7 @@ Consumers must use the published packages without modifying compiled bundles.
 Pause new admissions and finish active work before replacing shard owners.
 The fork reads version-1 and version-2 records, writes version-2 records, and preserves old streams through a current-tool baseline.
 Upstream version-1 readers reject newly written streams.
+Fork releases up to `2.3.0-secondstack.16` reject a stream that holds a data write from before the first completed step, so do not return to them once a later release has run.
 Missing historical declarations cannot be reconstructed.
 Returning to upstream requires a compatible reader or a separately reviewed offline conversion with a backup and tested restore.
 An old image alone is not a rollback plan.

@@ -386,8 +386,9 @@ interface AgentFinishCycleRecord extends ConversationRecordEnvelope {
  * One write to a named, client-facing data part (`useDataWriter`). Scoped to
  * the submission in the envelope: the part renders on the submission's
  * response message, anchored after the assistant step that had completed when
- * the write was made. The name is the part's identity within the response —
- * a later write to the same name updates the part in place.
+ * the write was made, or inside the first step while none has completed. The
+ * name is the part's identity within the response — a later write to the same
+ * name updates the part in place.
  */
 interface MessageDataWriteRecord extends ConversationRecordEnvelope {
 	type: 'message_data_write';
