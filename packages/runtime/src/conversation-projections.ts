@@ -241,14 +241,13 @@ export function projectConversationUi(
 		const projected = projectCompletedMessage(entry, supersededErrors.has(entry.id));
 		if (projected) {
 			if (projected.role === 'assistant' && projected.submissionId) {
+				insertAnchoredDataParts(projected, conversation, projected.submissionId);
 				const open = responseBySubmission.get(projected.submissionId);
 				if (open) {
 					mergeAssistantContinuation(open, projected);
-					appendAnchoredDataParts(open, conversation, projected.submissionId, projected.id);
 					continue;
 				}
 				responseBySubmission.set(projected.submissionId, projected);
-				appendAnchoredDataParts(projected, conversation, projected.submissionId, projected.id);
 				applyResponseMetadata(projected, conversation);
 			}
 			messages.push(projected);
@@ -302,6 +301,8 @@ export function projectConversationUi(
 	for (const inProgress of conversation.inProgressMessages.values()) {
 		const projected = projectInProgressMessage(inProgress);
 		if (!projected || byId.has(projected.id)) continue;
+		if (projected.submissionId)
+			insertAnchoredDataParts(projected, conversation, projected.submissionId);
 		// A live continuation stream (parented on the current leaf) extends its
 		// submission's open response message. Anything else — e.g. a ghost
 		// partial from an interrupted attempt awaiting terminalization —
@@ -333,21 +334,23 @@ function mergeAssistantContinuation(
 }
 
 /**
- * Append the response's data parts anchored to one assistant step, right
- * after that step's own parts — the position a live client saw them stream
+ * Insert the response's data parts anchored to one projected assistant step:
+ * after the blocks the step had when they were first written, or after all of
+ * its parts when it had completed — the position a live client saw them stream
  * into. First-write order within a step; a rewrite updated `data` in place.
  */
-function appendAnchoredDataParts(
-	message: ConversationUiMessage,
+function insertAnchoredDataParts(
+	step: ConversationUiMessage,
 	conversation: ReducedConversationState,
 	submissionId: string,
-	anchorEntryId: string,
 ): void {
-	const parts = conversation.responseDataParts.get(submissionId);
-	if (!parts) return;
-	for (const part of parts) {
-		if (part.anchorEntryId !== anchorEntryId) continue;
-		message.parts.push({ type: `data-${part.name}`, data: part.data });
+	let inserted = 0;
+	for (const part of conversation.responseDataParts.get(submissionId) ?? []) {
+		if (part.anchorEntryId !== step.id) continue;
+		const index =
+			part.anchorBlockCount === undefined ? step.parts.length : part.anchorBlockCount + inserted;
+		step.parts.splice(index, 0, { type: `data-${part.name}`, data: part.data });
+		inserted++;
 	}
 }
 

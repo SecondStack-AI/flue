@@ -163,11 +163,12 @@ interface ReducedConversationStateBase {
 	/**
 	 * Client-facing data parts per submission (`message_data_write`), in
 	 * first-write order. Each part is anchored after the assistant step that
-	 * had completed when it was first written; a later write to the same name
-	 * updates `data` in place, keeping the anchor.
+	 * had completed when it was first written, or inside the first step while
+	 * none has completed; a later write to the same name updates `data` in
+	 * place, keeping the anchor.
 	 */
 	responseDataParts: Map<string, ResponseDataPart[]>;
-	/** Last completed assistant entry per submission — the data-write anchor. */
+	/** Last completed assistant entry per submission — the preferred data-write anchor. */
 	lastAssistantEntryBySubmission: Map<string, string>;
 	/**
 	 * Retained record ids per submission whose bodies only the submission's
@@ -198,6 +199,8 @@ export interface ToolDeclaration {
 interface ResponseDataPart {
 	name: string;
 	anchorEntryId: string;
+	/** Blocks the anchor had when written mid-step; absent when it had completed. */
+	anchorBlockCount?: number;
 	data: unknown;
 }
 
@@ -1021,15 +1024,24 @@ export function applyConversationRecord(
 			if (!record.submissionId) {
 				fail(record, `Message data writes require a tracked submission.`);
 			}
-			const anchorEntryId = conversation.lastAssistantEntryBySubmission.get(record.submissionId);
+			const completedEntryId = conversation.lastAssistantEntryBySubmission.get(record.submissionId);
+			const started = completedEntryId
+				? undefined
+				: [...conversation.inProgressMessages.values()].findLast(
+						(message) => message.submissionId === record.submissionId,
+					);
+			const anchorEntryId = completedEntryId ?? started?.messageId;
 			if (!anchorEntryId) {
-				fail(record, `Message data writes require a completed assistant step to anchor to.`);
+				fail(record, `Message data writes require a started assistant message to anchor to.`);
 			}
+			const anchor = started
+				? { anchorEntryId, anchorBlockCount: started.blocks.size }
+				: { anchorEntryId };
 			const parts = conversation.responseDataParts.get(record.submissionId) ?? [];
 			const index = parts.findIndex((part) => part.name === record.name);
 			const next =
 				index < 0
-					? [...parts, { name: record.name, anchorEntryId, data: record.data }]
+					? [...parts, { name: record.name, ...anchor, data: record.data }]
 					: parts.map((part, partIndex) =>
 							// A rewrite updates the data in place: the part keeps its
 							// first-write anchor (and therefore its rendered position).

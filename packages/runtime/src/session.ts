@@ -812,9 +812,12 @@ export class Session implements FlueSession, AgentSubmissionSession {
 	private liveSubagents: Record<string, SubagentDefinition>;
 	private lastNarratedResources: ResourceSnapshot | undefined;
 	private lastRenderedResources: RenderedResources | undefined;
-	/** First assistant messageId of the active submission (the response message). */
+	/**
+	 * First assistant messageId of the active submission (the response message),
+	 * set once its start is durable: data writes anchor to it.
+	 */
 	private responseMessageId: string | undefined;
-	/** Whether the active submission has a durably completed assistant step (the data-write anchor). */
+	/** Whether the active submission has a durably completed assistant step. */
 	private responseHasCompletedStep = false;
 	/** Aggregate usage across the active submission's completed assistant steps. */
 	private responseUsage: PromptUsage | undefined;
@@ -823,10 +826,10 @@ export class Session implements FlueSession, AgentSubmissionSession {
 	/** Ordered append chain for `useDataWriter` writes; awaited before the response settles. */
 	private outputWriteQueue: Promise<unknown> = Promise.resolve();
 	/**
-	 * `useDataWriter` writes made before the response's first durable
-	 * assistant step exists (`useAgentStart` and other pre-turn-1 callbacks):
-	 * canonical data-write records need a completed step to anchor to, so
-	 * these buffer until the first one commits and flush with it, in order.
+	 * `useDataWriter` writes made before the response message has durably
+	 * started (`useAgentStart` and other pre-turn-1 callbacks): canonical
+	 * data-write records need an assistant message to anchor to, so these
+	 * buffer until its start commits and flush with it, in order.
 	 */
 	private pendingPreAnchorDataWrites: Array<{ name: string; data: unknown }> = [];
 	/**
@@ -1299,9 +1302,9 @@ export class Session implements FlueSession, AgentSubmissionSession {
 	 * their whole point. The writer API is synchronous, so appends chain on an
 	 * ordered queue; the queue is awaited before the response settles, and an
 	 * append failure there fails the submission (fail fast, never silent).
-	 * The one exception: writes made before the response's first assistant
-	 * step completes buffer until that anchor commits (the record projection
-	 * anchors data parts to a completed step).
+	 * The one exception: writes made before the response message starts buffer
+	 * until that start commits (the record projection anchors data parts to an
+	 * assistant message).
 	 */
 	private enqueueMessageDataWrite(name: string, data: unknown): void {
 		if (!this.activeSubmissionId) {
@@ -1309,11 +1312,11 @@ export class Session implements FlueSession, AgentSubmissionSession {
 				`[flue] Message data "${name}" can only be written while the agent is responding — write from tool run functions (and other callbacks that run during a submission).`,
 			);
 		}
-		// Pre-anchor window (a fresh submission's useAgentStart, before turn 1
-		// completes a step): the record cannot anchor yet, so buffer it. A
-		// delivery joining a live response has a completed step and writes
-		// through directly — identical hook code either way.
-		if (!this.responseHasCompletedStep) {
+		// Pre-anchor window (a fresh submission's useAgentStart, before turn 1's
+		// message starts): the record cannot anchor yet, so buffer it. A
+		// delivery joining a live response has an anchor and writes through
+		// directly — identical hook code either way.
+		if (!this.responseMessageId) {
 			this.pendingPreAnchorDataWrites.push({ name, data });
 			return;
 		}
@@ -1342,10 +1345,9 @@ export class Session implements FlueSession, AgentSubmissionSession {
 	}
 
 	/**
-	 * Flush data writes buffered before the response's first completed
-	 * assistant step, in write order. Runs at the moment the anchor commits;
-	 * writes buffered by an attempt that never completes a step die with it,
-	 * like every other live write of a failed attempt.
+	 * Flush data writes buffered before the response message started, in write
+	 * order. Runs at the moment the anchor commits; writes buffered by an
+	 * attempt that never starts a message die with it.
 	 */
 	private flushPreAnchorDataWrites(): void {
 		const writes = this.pendingPreAnchorDataWrites;
@@ -2342,7 +2344,6 @@ export class Session implements FlueSession, AgentSubmissionSession {
 						// already ran, safely, before the model call).
 						const isResponseFirstMessage =
 							this.activeSubmissionId !== undefined && this.responseMessageId === undefined;
-						if (isResponseFirstMessage) this.responseMessageId = messageId;
 						await this.appendCanonical([
 							...(await this.leadingToolDeclarationRecords()),
 							{
@@ -2356,6 +2357,10 @@ export class Session implements FlueSession, AgentSubmissionSession {
 									: {}),
 							},
 						]);
+						if (isResponseFirstMessage) {
+							this.responseMessageId = messageId;
+							this.flushPreAnchorDataWrites();
+						}
 					}
 					this.emit({ type: 'message_start', message: event.message, turnId });
 					break;
@@ -2566,7 +2571,6 @@ export class Session implements FlueSession, AgentSubmissionSession {
 										? addUsage(this.responseUsage, stepUsage)
 										: stepUsage;
 								}
-								this.flushPreAnchorDataWrites();
 							}
 							this.canonicalToolRequestMessageId = event.message.content.some(
 								(content) => content.type === 'toolCall',
