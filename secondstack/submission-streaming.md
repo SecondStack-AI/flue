@@ -35,6 +35,9 @@ These are trusted store reads, not an authorization boundary: the embedding appl
 
 Submission scope includes that submission's assistant and tool events and subsequent root user messages needed to show steering.
 It omits conversation-reset snapshots, unrelated assistant responses and helper conversations.
+A model step that failed carries `failure` on its `message-completed` chunk: the error message, and whether Flue retries this kind of error.
+Its text stays part of the answer until a retry in the same submission writes text or calls a tool, and then goes from where that step began.
+Once the submission has ended, the text that remained also stays in the model context of later turns.
 It preserves original chunk bodies and positions rather than rebuilding a second UI protocol.
 Joined submissions retain the existing answering-submission linkage when resolving the final reply.
 Errors, data, metadata, incarnation UID and local read cancellation retain their default semantics.

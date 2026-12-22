@@ -441,7 +441,9 @@ export function findTrailingPartialToolBatch(
  * marker is the transport) — checked first. The pattern list is the
  * best-effort heuristic for error messages Flue does not author.
  */
-export function isRetryableModelError(message: AssistantMessage): boolean {
+export function isRetryableModelError(
+	message: Pick<AssistantMessage, 'stopReason' | 'errorMessage'>,
+): boolean {
 	if (message.stopReason !== 'error' || !message.errorMessage) return false;
 	if (message.errorMessage.includes(RETRYABLE_INTERRUPTION_MARKER)) return true;
 	// pi-ai's OpenAI-compatible layer stamps unrecognized wire finish_reasons

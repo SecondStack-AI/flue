@@ -18,9 +18,11 @@ The Apache-2.0 license and upstream history are retained.
 | Serialized settlement append (withastro/flue#958)                 | Runtime test races two finalizers on one writer; PostgreSQL adapter suite                    | Upstream settles an already durable canonical record idempotently under concurrency    |
 | Bounded Node conversation fold residency (withastro/flue#822)     | Runtime regression covers eviction, active turns and rehydration                             | Upstream bounds reduced state independently of producer ownership                      |
 | Data writes while the first step streams (withastro/flue#992)     | Runtime tests cover live delivery, reconnect, cancellation, retry, crash and old records     | Move to Flue 3, which shows a waiting model call in its own way                        |
+| Interrupted answers: `failure` on `message-completed`, text kept  | Runtime tests drive failed, retried and stopped model calls and the turn after them          | Upstream reports failed steps to streams and keeps their text in later context         |
 
 Upstream closed withastro/flue#992 as intended behavior: Flue 3 refuses every data write made during a model call.
 Drop this change when moving to Flue 3, and show a waiting call through Pi's live generation state instead (`generation.deferred` or `generation.retry` in the `pi.live` document).
+The interrupted answers change is not filed upstream, because Flue 2 is no longer developed there.
 
 SecondStack Agent Platform owns the external shard fence for `start({ reclaimLeasesOnStartup: true })` and must hold exclusive runtime ownership of the persistence scope before enabling it.
 

@@ -117,6 +117,11 @@ export type ConversationStreamChunk =
 			type: 'message-completed';
 			conversationId: string;
 			messageId: string;
+			/**
+			 * The model call failed. A retry of it writes the answer again, from where this step began.
+			 * `retryable` says whether this kind of error is retried, not whether attempts are left.
+			 */
+			failure?: { message?: string; retryable: boolean };
 			timestamp?: string;
 			position: ConversationChunkPosition;
 	  }

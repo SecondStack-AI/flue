@@ -14,6 +14,7 @@ import {
 	toolResultEntryId,
 } from './conversation-reducer.ts';
 import { toolResultOutput, toolResultText } from './message-rendering.ts';
+import { isRetryableModelError } from './submission-state.ts';
 
 interface AgentConversationSettlement {
 	submissionId: string;
@@ -136,7 +137,17 @@ type ConversationStreamChunkBody =
 			durationMs?: number;
 			timestamp?: string;
 	  }
-	| { type: 'message-completed'; conversationId: string; messageId: string; timestamp?: string }
+	| {
+			type: 'message-completed';
+			conversationId: string;
+			messageId: string;
+			/**
+			 * The model call failed. A retry of it writes the answer again, from where this step began.
+			 * `retryable` says whether this kind of error is retried, not whether attempts are left.
+			 */
+			failure?: { message?: string; retryable: boolean };
+			timestamp?: string;
+	  }
 	| {
 			type: 'submission-settled';
 			conversationId: string;
@@ -428,6 +439,17 @@ function encodeRecord(
 					type: 'message-completed',
 					conversationId,
 					messageId: uiMessageId(record.messageId),
+					...(record.stopReason === 'error'
+						? {
+								failure: {
+									...(record.error === undefined ? {} : { message: record.error }),
+									retryable: isRetryableModelError({
+										stopReason: record.stopReason,
+										errorMessage: record.error,
+									}),
+								},
+							}
+						: {}),
 					...(record.timestamp ? { timestamp: record.timestamp } : {}),
 				},
 			];
