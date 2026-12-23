@@ -340,6 +340,8 @@ export interface ReducedInstanceState {
 
 export interface ConversationProjectionOptions {
 	resolveAttachment?: (attachment: AttachmentRef) => { data: string; mimeType: string };
+	/** The submission still running, whose failed steps a retry may replace. */
+	activeSubmissionId?: string;
 }
 
 export interface ReducedContextEntry {
@@ -1292,6 +1294,8 @@ function pathToContextEntries(
 					afterNext.message.role === 'signal' &&
 					afterNext.message.type === 'stream_continued';
 				if (!resumable) {
+					const draft = interruptedDraft(path, index, options.activeSubmissionId);
+					if (draft) messages.push({ message: draft, sourceEntry: entry });
 					index += 1;
 					continue;
 				}
@@ -1325,6 +1329,42 @@ function pathToContextEntries(
 		index += 1;
 	}
 	return messages;
+}
+
+/**
+ * The text a failed or aborted step leaves on screen once its submission has ended.
+ * While the submission still runs, a retry may replace the text, so the model does not see it.
+ * A later step that wrote text or called a tool has replaced it.
+ * Reasoning and unfinished tool calls stay out, and the message reads as completed
+ * because Pi drops error and aborted messages from provider requests.
+ */
+function interruptedDraft(
+	path: ReducedEntry[],
+	index: number,
+	activeSubmissionId: string | undefined,
+): AssistantMessage | undefined {
+	const entry = path[index];
+	if (entry?.type !== 'message' || entry.message.role !== 'assistant') return undefined;
+	const { submissionId, message } = entry;
+	if (!submissionId || submissionId === activeSubmissionId) return undefined;
+	const content = message.content.flatMap((block) =>
+		block.type === 'text' && block.text ? [{ type: 'text' as const, text: block.text }] : [],
+	);
+	if (content.length === 0) return undefined;
+	const replaced = path
+		.slice(index + 1)
+		.some(
+			(later) =>
+				later.type === 'message' &&
+				later.submissionId === submissionId &&
+				later.message.role === 'assistant' &&
+				later.message.content.some(
+					(block) => block.type === 'toolCall' || (block.type === 'text' && block.text),
+				),
+		);
+	if (message.stopReason === 'error' && replaced) return undefined;
+	const { errorMessage: _, ...rest } = message;
+	return { ...rest, content, stopReason: 'stop' };
 }
 
 function appendEntry(

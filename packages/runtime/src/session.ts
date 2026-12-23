@@ -4991,6 +4991,7 @@ export class Session implements FlueSession, AgentSubmissionSession {
 		const conversation = await this.requireConversation();
 		const resolved = await this.resolveCanonicalContextAttachments(conversation);
 		const entries = buildConversationContextEntries(conversation, {
+			activeSubmissionId: this.activeSubmissionId,
 			resolveAttachment: (attachment) => {
 				const image = resolved.get(attachment.id);
 				if (!image) throw new AttachmentNotAvailableError({ attachmentId: attachment.id });
@@ -5322,6 +5323,7 @@ export class Session implements FlueSession, AgentSubmissionSession {
 
 			const canonicalConversation = await this.requireConversation();
 			const contextEntries = buildConversationContextEntries(canonicalConversation, {
+				activeSubmissionId: this.activeSubmissionId,
 				resolveAttachment: (attachment) => {
 					return { data: '', mimeType: attachment.mimeType };
 				},
